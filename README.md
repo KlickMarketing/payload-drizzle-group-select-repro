@@ -1,67 +1,70 @@
-# Payload Blank Template
+# Repro: `select` that leaves out a group still joins the arrays inside it
 
-This template comes configured with the bare minimum to get started on anything you need.
+With `select` in include mode, the drizzle adapters (`@payloadcms/db-sqlite`, `@payloadcms/db-postgres`, `@payloadcms/db-d1-sqlite`) still walk a group field that is not selected.
+Every `array` nested in that group is added to the query as a subselect, even though `afterRead` then strips the group from the result.
+The documents come back correct, so the only symptom is extra SQL on every narrow read.
 
-## Quick start
+Payload `3.92.1`, `@payloadcms/db-sqlite` `3.92.1`.
 
-This template can be deployed directly from our Cloud hosting and it will setup MongoDB and cloud S3 object storage for media.
+## Run
 
-## Quick Start - local setup
+```sh
+pnpm i && pnpm repro
+```
 
-To spin up this template locally, follow these steps:
+No `.env` is needed: the script uses `file:./repro.db` and deletes it on each run.
 
-### Clone
+## Setup
 
-After you click the `Deploy` button above, you'll want to have standalone copy of this repo on your machine. If you've already cloned this repo, skip to [Development](#development).
+`src/collections/Posts.ts`:
 
-### Development
+```ts
+fields: [
+  { name: 'slug', type: 'text' },
+  {
+    name: 'meta',
+    type: 'group',
+    fields: [{ name: 'tags', type: 'array', fields: [{ name: 'name', type: 'text' }] }],
+  },
+]
+```
 
-1. First [clone the repo](#clone) if you have not done so already
-2. `cd my-project && cp .env.example .env` to copy the example environment variables. You'll need to add the `MONGODB_URL` from your Cloud project to your `.env` if you want to use S3 storage and the MongoDB database that was created for you.
+`src/repro.ts` seeds one post with two tags, turns on drizzle query logging (the adapter's `logger` option, `src/sql-log.ts`) and prints the SQL of:
 
-3. `pnpm install && pnpm dev` to install dependencies and start the dev server
-4. open `http://localhost:3000` to open the app in your browser
+```ts
+await payload.find({ collection: 'posts', select: { slug: true } })
+await payload.find({ collection: 'posts', select: { slug: true, meta: true } })
+```
 
-That's it! Changes made in `./src` will be reflected in your app. Follow the on-screen instructions to login and create your first admin user. Then check out [Production](#production) once you're ready to build and serve your app, and [Deployment](#deployment) when you're ready to go live.
+## Expected vs actual
 
-#### Docker (Optional)
+`select: { slug: true }`
 
-If you prefer to use Docker for local development instead of a local MongoDB instance, the provided docker-compose.yml file can be used.
+Expected:
 
-To do so, follow these steps:
+```sql
+select "id", "slug" from "posts" "posts" order by "posts"."created_at" desc
+```
 
-- Modify the `MONGODB_URL` in your `.env` file to `mongodb://127.0.0.1/<dbname>`
-- Modify the `docker-compose.yml` file's `MONGODB_URL` to match the above `<dbname>`
-- Run `docker-compose up` to start the database, optionally pass `-d` to run in the background.
+Actual (3.92.1):
 
-## How it works
+```sql
+select "id", "slug", (select coalesce(json_group_array(json_array("_order", "id", "name")), json_array()) as "data" from (select * from "posts_meta_tags" "posts_meta_tags" where "posts_meta_tags"."_parent_id" = "posts"."id" order by "posts_meta_tags"."_order" asc) "posts_meta_tags") as "meta_tags" from "posts" "posts" order by "posts"."created_at" desc
+```
 
-The Payload config is tailored specifically to the needs of most websites. It is pre-configured in the following ways:
+`select: { slug: true, meta: true }` (contrast) produces the same statement, which is correct there because the group is selected.
+The returned document is `{"id":1,"slug":"hello"}` in the first case and includes `meta.tags` in the second, so only the SQL is wrong.
 
-### Collections
+## Where the fix goes
 
-See the [Collections](https://payloadcms.com/docs/configuration/collections) docs for details on how to extend this functionality.
+`packages/drizzle/src/find/traverseFields.ts`, the `case 'group':` / `case 'tab':` branch.
+It only breaks when `select[field.name] === false` (exclude mode), then recurses with `select: undefined` and `selectAllOnCurrentLevel: false`, and the nested `array` case only skips when `select` is set.
+Adding this after the existing `fieldSelect === false` check gives the expected SQL above, and leaves `select: { meta: true }`, `select: { meta: { tags: true } }` and reads with no `select` unchanged:
 
-- #### Users (Authentication)
+```ts
+if (field.type === 'group' && select && selectMode === 'include' && typeof fieldSelect === 'undefined' && !selectAllOnCurrentLevel) {
+  break
+}
+```
 
-  Users are auth-enabled collections that have access to the admin panel.
-
-  For additional help, see the official [Auth Example](https://github.com/payloadcms/payload/tree/3.x/examples/auth) or the [Authentication](https://payloadcms.com/docs/authentication/overview#authentication-overview) docs.
-
-- #### Media
-
-  This is the uploads enabled collection. It features pre-configured sizes, focal point and manual resizing to help you manage your pictures.
-
-### Docker
-
-Alternatively, you can use [Docker](https://www.docker.com) to spin up this template locally. To do so, follow these steps:
-
-1. Follow [steps 1 and 2 from above](#development), the docker-compose file will automatically use the `.env` file in your project root
-1. Next run `docker-compose up`
-1. Follow [steps 4 and 5 from above](#development) to login and create your first admin user
-
-That's it! The Docker instance will help you get up and running quickly while also standardizing the development environment across your teams.
-
-## Questions
-
-If you have any issues or questions, reach out to us on [Discord](https://discord.com/invite/payload) or start a [GitHub discussion](https://github.com/payloadcms/payload/discussions).
+The rest of this repo is the unchanged `create-payload-app -t blank` template (SQLite).
